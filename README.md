@@ -152,3 +152,4 @@ python3 test_gemini.py
 ```bash
 pytest -q
 ```
+С уважением, разработчик: @nezatykaev
