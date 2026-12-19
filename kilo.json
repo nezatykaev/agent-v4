@@ -1,0 +1,20 @@
+{
+  "$schema": "https://app.kilo.ai/config.json",
+  "mcp": {
+    "ubuntu-visual-driver": {
+      "type": "local",
+      "command": [
+        "/home/code/Documents/agent/v4/.venv/bin/python3",
+        "-m",
+        "visual_driver.mcp_server"
+      ],
+      "environment": {
+        "PYTHONPATH": "/home/code/Documents/agent/v4",
+        "DISPLAY": ":1",
+        "XAUTHORITY": "/run/user/1000/gdm/Xauthority"
+      },
+      "enabled": true,
+      "timeout": 20000
+    }
+  }
+}

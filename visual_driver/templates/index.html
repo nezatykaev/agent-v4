@@ -1,0 +1,310 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Visual Driver Control Plane</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <style>
+    :root { color-scheme: dark; }
+    body { background:#131314; color:#e3e3e3; }
+    .surface { background:#1e1f20; }
+    .muted { color:#aeb0b3; }
+    .border-soft { border-color:#36383a; }
+    .scrollbar::-webkit-scrollbar { width:7px; height:7px; }
+    .scrollbar::-webkit-scrollbar-thumb { background:#45474a; border-radius:8px; }
+    .active-tab { background:#333537; color:#f2f2f2; }
+  </style>
+</head>
+<body class="h-screen overflow-hidden">
+  <div class="flex h-full">
+    <aside class="surface flex w-[330px] shrink-0 flex-col border-r border-soft">
+      <div class="border-b border-soft p-4">
+        <div class="mb-4 flex items-center justify-between">
+          <div><div class="text-lg font-semibold">Visual Driver</div><div class="muted text-xs">Центральная панель агентов</div></div>
+          <span id="dbStatus" class="rounded-full bg-zinc-700 px-2 py-1 text-xs">DB…</span>
+        </div>
+        <button id="newTaskBtn" class="w-full rounded-xl bg-blue-600 px-3 py-2 text-sm font-medium hover:bg-blue-500">＋ Новая задача</button>
+        <input id="search" class="mt-3 w-full rounded-lg border border-soft bg-[#131314] px-3 py-2 text-sm outline-none focus:border-blue-500" placeholder="Поиск задач">
+        <select id="nodeFilter" class="mt-2 w-full rounded-lg border border-soft bg-[#131314] px-3 py-2 text-sm"><option value="">Все ноды</option></select>
+      </div>
+      <div class="flex-1 overflow-y-auto p-2 scrollbar">
+        <div id="taskList" class="space-y-1"></div>
+      </div>
+      <div class="max-h-48 overflow-y-auto border-t border-soft p-3 scrollbar">
+        <div class="mb-2 text-xs font-semibold uppercase tracking-wide muted">Агентские узлы</div>
+        <div id="nodeList" class="space-y-2"></div>
+      </div>
+      <div class="border-t border-soft p-3 text-xs muted">
+        <div class="flex justify-between"><span>PostgreSQL</span><span id="dbFooter">проверка…</span></div>
+        <div class="mt-1 flex justify-between"><span>Узлов online</span><span id="nodeCount">0</span></div>
+      </div>
+    </aside>
+
+    <main class="flex min-w-0 flex-1 flex-col">
+      <header class="surface flex items-center justify-between border-b border-soft px-5 py-3">
+        <div><h1 id="pageTitle" class="font-medium">Новая задача / Выполнение</h1><p id="pageSubtitle" class="muted mt-0.5 text-xs">Очередь задач и события агентских узлов</p></div>
+        <div class="flex gap-2">
+          <button data-tab="workspace" class="tab active-tab rounded-lg px-3 py-2 text-sm">Задачи</button>
+          <button data-tab="live" class="tab rounded-lg px-3 py-2 text-sm">Живой экран</button>
+          <button data-tab="logs" class="tab rounded-lg px-3 py-2 text-sm">Системные логи</button>
+          <button id="settingsBtn" class="rounded-lg border border-soft px-3 py-2 text-sm hover:bg-zinc-800">Настройки сервера</button>
+          <button id="addNodeBtn" class="rounded-lg border border-soft px-3 py-2 text-sm hover:bg-zinc-800">＋ Узел</button>
+        </div>
+      </header>
+
+      <section id="workspace" class="flex min-h-0 flex-1 gap-4 overflow-y-auto p-5 scrollbar">
+        <div id="taskComposer" class="surface h-fit w-full rounded-2xl border border-soft p-5">
+          <div class="mb-4 text-lg font-semibold">Поставить задачу</div>
+          <label class="mb-1 block text-sm muted">Агентский узел</label>
+          <select id="targetNode" class="mb-4 w-full rounded-lg border border-soft bg-[#131314] px-3 py-2"></select>
+          <label class="mb-1 block text-sm muted">Задача</label>
+          <textarea id="taskTitle" rows="4" class="w-full resize-y rounded-lg border border-soft bg-[#131314] px-3 py-2 outline-none focus:border-blue-500" placeholder="Опишите действие, которое нужно выполнить в GUI"></textarea>
+          <div class="mt-3 flex items-center gap-3">
+            <label class="text-sm muted">Макс. шагов</label><input id="maxSteps" type="number" min="1" max="10000" value="200" class="w-24 rounded-lg border border-soft bg-[#131314] px-2 py-2">
+            <div class="flex gap-1"><button type="button" class="step-preset rounded border border-soft px-2 py-2 text-xs" data-steps="50">50</button><button type="button" class="step-preset rounded border border-soft px-2 py-2 text-xs" data-steps="500">500</button><button type="button" class="step-preset rounded border border-soft px-2 py-2 text-xs" data-steps="3000">3000</button></div>
+            <button id="submitTask" class="ml-auto rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium hover:bg-blue-500">Запустить</button>
+          </div>
+          <p id="composerMessage" class="mt-3 text-sm muted"></p>
+        </div>
+
+        <div id="taskDetail" class="hidden min-w-0 flex-1">
+          <div class="surface mb-4 rounded-2xl border border-soft p-4">
+            <div class="flex items-start justify-between gap-4">
+              <div><h2 id="detailTitle" class="font-semibold"></h2><p id="detailMeta" class="muted mt-1 text-xs"></p><p id="detailSummary" class="mt-3 text-sm"></p></div>
+              <div class="flex shrink-0 flex-wrap items-center justify-end gap-3">
+                <label class="muted flex items-center gap-2 text-sm"><input id="auto-scroll-checkbox" type="checkbox" checked class="accent-blue-500">Автопрокрутка</label>
+                <button id="stopTaskBtn" class="hidden rounded-lg bg-red-700 px-3 py-2 text-sm hover:bg-red-600">Остановить</button>
+              </div>
+            </div>
+          </div>
+          <div id="timeline" class="space-y-3"></div>
+          <section id="followupPanel" class="surface mt-4 hidden rounded-2xl border border-soft p-4">
+            <h3 class="mb-2 font-semibold">Продолжить диалог / Уточнить задачу</h3>
+            <textarea id="followupMessage" rows="3" maxlength="10000" class="w-full rounded-lg border border-soft bg-[#131314] px-3 py-2" placeholder="Например: теперь нажми «Отправить» и проверь результат"></textarea>
+            <div class="mt-3 flex flex-wrap items-center justify-between gap-3">
+              <label class="muted text-sm">Шагов в новом раунде <input id="followupMaxSteps" type="number" min="1" max="100" value="20" class="ml-2 w-20 rounded border border-soft bg-[#131314] p-2 text-white"></label>
+              <button id="sendFollowup" class="rounded-lg bg-blue-600 px-4 py-2 text-sm hover:bg-blue-500">Отправить</button>
+            </div>
+            <p id="followupError" class="mt-2 text-sm text-red-300"></p>
+          </section>
+        </div>
+      </section>
+
+      <section id="live" class="hidden min-h-0 flex-1 overflow-y-auto p-5 scrollbar">
+        <div class="surface rounded-2xl border border-soft p-4">
+          <div class="mb-4 flex flex-wrap items-center gap-3">
+            <select id="liveNode" class="rounded-lg border border-soft bg-[#131314] px-3 py-2"></select>
+            <button id="refreshScreen" class="rounded-lg bg-zinc-700 px-3 py-2 text-sm hover:bg-zinc-600">Обновить</button>
+            <label class="muted flex items-center gap-2 text-sm"><input id="autoRefresh" type="checkbox"> Автообновление каждые 2 сек</label>
+            <span id="liveStatus" class="muted text-sm"></span>
+          </div>
+          <img id="liveImage" class="mx-auto max-h-[75vh] rounded-lg border border-soft object-contain" alt="Последний скриншот узла">
+          <div class="mt-4 flex flex-wrap items-end gap-2">
+            <label class="text-sm muted">Тестовый клик X<input id="clickX" type="number" min="0" max="1000" value="500" class="mt-1 block w-24 rounded border border-soft bg-[#131314] p-2"></label>
+            <label class="text-sm muted">Y<input id="clickY" type="number" min="0" max="1000" value="500" class="mt-1 block w-24 rounded border border-soft bg-[#131314] p-2"></label>
+            <button id="testClick" class="rounded-lg border border-soft px-3 py-2 text-sm hover:bg-zinc-800">Кликнуть</button>
+            <span class="muted text-xs">Действие управляет реальным экраном выбранного узла.</span>
+          </div>
+        </div>
+      </section>
+
+      <section id="logs" class="hidden min-h-0 flex-1 p-5">
+        <div class="surface flex h-full flex-col rounded-2xl border border-soft p-4">
+          <div class="mb-3 flex items-center justify-between"><h2 class="font-semibold">Логи центрального сервера</h2><button id="refreshLogs" class="rounded-lg bg-zinc-700 px-3 py-2 text-sm">Обновить</button></div>
+          <pre id="logOutput" class="scrollbar min-h-0 flex-1 overflow-auto rounded-lg bg-[#101112] p-3 text-xs leading-5 text-green-300">Загрузка…</pre>
+        </div>
+      </section>
+    </main>
+  </div>
+  <button id="scrollToLatest" class="fixed bottom-5 right-5 z-20 hidden rounded-full border border-soft bg-blue-600 px-4 py-2 text-sm font-medium shadow-lg hover:bg-blue-500">↓ Вниз</button>
+
+  <dialog id="nodeDialog" class="w-full max-w-2xl rounded-2xl border border-soft bg-[#1e1f20] p-5 text-white backdrop:bg-black/70">
+    <form method="dialog" id="nodeForm">
+      <h2 class="mb-3 text-lg font-semibold">Добавить агентский узел</h2>
+      <input id="nodeName" required pattern="[A-Za-z0-9_А-Яа-яЁё .-]{2,64}" maxlength="64" class="w-full rounded-lg border border-soft bg-[#131314] px-3 py-2" placeholder="Например: дом1">
+      <div class="mt-4 flex justify-end gap-2"><button type="button" id="closeNodeDialog" class="rounded-lg px-3 py-2 text-sm">Закрыть</button><button type="button" id="createNode" class="rounded-lg bg-blue-600 px-3 py-2 text-sm">Создать</button></div>
+      <p id="nodeToken" class="mt-3 hidden text-sm muted"></p>
+      <div id="localInstallPanel" class="mt-3 hidden">
+        <label class="mb-1 block text-sm muted">Для локальной сети <span class="font-mono">192.168.1.47:8080</span></label>
+        <pre id="localInstallText" class="whitespace-pre-wrap break-all rounded-lg bg-[#101112] p-3 text-xs"></pre>
+        <button type="button" id="copyLocalInstall" class="mt-2 rounded-lg bg-emerald-700 px-3 py-2 text-sm">Скопировать локальную команду</button>
+      </div>
+      <div id="tunnelInstallPanel" class="mt-3 hidden">
+        <label class="mb-1 block text-sm muted">Для подключения через текущий адрес туннеля</label>
+        <pre id="tunnelInstallText" class="whitespace-pre-wrap break-all rounded-lg bg-[#101112] p-3 text-xs"></pre>
+        <button type="button" id="copyInstall" class="mt-2 rounded-lg bg-blue-700 px-3 py-2 text-sm">Скопировать команду через туннель</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="settingsDialog" class="w-full max-w-lg rounded-2xl border border-soft bg-[#1e1f20] p-5 text-white backdrop:bg-black/70">
+    <form method="dialog">
+      <h2 class="mb-4 text-lg font-semibold">Настройки VLM сервера</h2>
+      <label class="mb-1 block text-sm muted" for="settingModel">Модель</label>
+      <input id="settingModel" required class="mb-3 w-full rounded-lg border border-soft bg-[#131314] px-3 py-2">
+      <label class="mb-1 block text-sm muted" for="settingBaseUrl">OpenAI-compatible URL</label>
+      <input id="settingBaseUrl" type="url" required class="mb-3 w-full rounded-lg border border-soft bg-[#131314] px-3 py-2">
+      <label class="mb-1 block text-sm muted" for="settingApiKey">API key (оставьте пустым, чтобы не менять)</label>
+      <input id="settingApiKey" type="password" autocomplete="new-password" class="w-full rounded-lg border border-soft bg-[#131314] px-3 py-2">
+      <label class="mb-1 mt-3 block text-sm muted" for="settingMaxSteps">MAX_STEPS (по умолчанию 200)</label>
+      <input id="settingMaxSteps" type="number" min="1" max="10000" class="w-full rounded-lg border border-soft bg-[#131314] px-3 py-2">
+      <p id="settingsStatus" class="mt-2 text-sm muted"></p>
+      <div class="mt-4 flex justify-end gap-2"><button type="button" id="closeSettings" class="rounded-lg px-3 py-2 text-sm">Закрыть</button><button type="button" id="saveSettings" class="rounded-lg bg-blue-600 px-3 py-2 text-sm">Сохранить</button></div>
+    </form>
+  </dialog>
+  <dialog id="imageDialog" class="max-h-[95vh] max-w-[95vw] rounded-xl bg-black p-2 backdrop:bg-black/80"><img id="modalImage" class="max-h-[90vh] max-w-[90vw] object-contain" alt="Увеличенный скриншот"></dialog>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const esc = (value) => String(value ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;","'":"&#39;"}[c]));
+let nodes = [], tasks = [], selectedTask = null, refreshTimer = null;
+const taskStepCounts = new Map();
+try { $("auto-scroll-checkbox").checked = localStorage.getItem("visual-driver-auto-scroll") !== "false"; } catch {}
+function scrollLatestStep(force = false) {
+  if (!force && !$("auto-scroll-checkbox").checked) return;
+  const latest = $("timeline").lastElementChild;
+  if (latest) latest.scrollIntoView({behavior:"smooth", block:"end"});
+}
+function updateScrollButton() {
+  const workspace = $("workspace");
+  const awayFromBottom = workspace.scrollHeight - workspace.scrollTop - workspace.clientHeight > 120;
+  $("scrollToLatest").classList.toggle("hidden", !selectedTask || $("taskDetail").classList.contains("hidden") || !awayFromBottom);
+}
+$("auto-scroll-checkbox").onchange = () => {
+  try { localStorage.setItem("visual-driver-auto-scroll", String($("auto-scroll-checkbox").checked)); } catch {}
+};
+$("workspace").addEventListener("scroll", updateScrollButton, {passive:true});
+$("scrollToLatest").onclick = () => scrollLatestStep(true);
+async function api(path, options={}) {
+  const response = await fetch(path, {credentials:"same-origin", headers:{"Content-Type":"application/json", ...(options.headers||{})}, ...options});
+  if (!response.ok) {
+    let detail = `HTTP ${response.status}`;
+    try {
+      const body = await response.json();
+      if (Array.isArray(body.detail)) detail = body.detail.map(item => {
+        if (item.loc?.includes("node_name")) return `Имя узла: ${item.type === "string_pattern_mismatch" ? "используйте 2–64 символа: кириллицу, латиницу, цифры, пробел, точку, дефис или подчёркивание." : item.msg}`;
+        return `${item.loc?.slice(-1)[0] || "Поле"}: ${item.msg}`;
+      }).join("; ");
+      else if (body.detail) detail = String(body.detail);
+    } catch { detail = (await response.text()).slice(0,500); }
+    throw new Error(detail);
+  }
+  if (response.status === 204) return null;
+  return response.json();
+}
+function statusDot(status) {
+  const color = {completed:"bg-emerald-400",running:"bg-blue-400 animate-pulse",queued:"bg-blue-400",error:"bg-red-400",stopped:"bg-zinc-500",online:"bg-emerald-400",offline:"bg-zinc-500",busy:"bg-blue-400"}[status] || "bg-zinc-500";
+  return `<span class="inline-block h-2 w-2 rounded-full ${color}"></span>`;
+}
+async function loadNodes() {
+  try {
+    const selectedFilter = $("nodeFilter").value;
+    const selectedTarget = $("targetNode").value;
+    const selectedLive = $("liveNode").value;
+    nodes = await api("/api/nodes");
+    const options = nodes.map(n=>`<option value="${esc(n.node_name)}">${esc(n.node_name)} · ${esc(n.status)}</option>`).join("");
+    $("nodeFilter").innerHTML = `<option value="">Все ноды</option>${options}`;
+    $("targetNode").innerHTML = options || `<option value="">Нет зарегистрированных узлов</option>`;
+    $("liveNode").innerHTML = options || `<option value="">Нет зарегистрированных узлов</option>`;
+    if (selectedFilter && nodes.some(n=>n.node_name===selectedFilter)) $("nodeFilter").value = selectedFilter;
+    if (nodes.some(n=>n.node_name===selectedTarget)) $("targetNode").value = selectedTarget;
+    if (nodes.some(n=>n.node_name===selectedLive)) $("liveNode").value = selectedLive;
+    $("nodeList").innerHTML = nodes.map(n=>`<div class="flex items-center gap-2 text-xs"><span class="min-w-0 flex-1 truncate">${statusDot(n.status)} ${esc(n.node_name)}</span><button class="rotate-node rounded border border-soft px-2 py-1 hover:bg-zinc-700" data-id="${esc(n.id)}">Подключить</button></div>`).join("") || `<div class="text-xs muted">Узлов пока нет</div>`;
+    document.querySelectorAll(".rotate-node").forEach(button=>button.onclick=()=>rotateNodeToken(button.dataset.id));
+    $("nodeCount").textContent = nodes.filter(n=>n.status === "online" || n.status === "busy").length;
+  } catch(e) { $("dbStatus").textContent="ошибка"; $("dbFooter").textContent=e.message; }
+}
+async function loadTasks() {
+  try {
+    const params = new URLSearchParams();
+    if ($("nodeFilter").value) params.set("node_name", $("nodeFilter").value);
+    if ($("search").value.trim()) params.set("search", $("search").value.trim());
+    tasks = await api(`/api/tasks?${params}`);
+    $("taskList").innerHTML = tasks.map(t=>`<button data-id="${t.id}" class="task-row w-full rounded-xl p-3 text-left hover:bg-zinc-800 ${selectedTask===t.id?'bg-zinc-800':''}"><div class="flex items-center gap-2">${statusDot(t.status)}<span class="min-w-0 flex-1 truncate text-sm">${esc(t.title)}</span></div><div class="muted mt-2 flex justify-between text-[11px]"><span>${esc(t.node_name)} · ${esc(t.source)}</span><span>${t.duration_sec==null?'':`${Number(t.duration_sec).toFixed(1)}с`}</span></div></button>`).join("") || `<div class="p-4 text-sm muted">Задач пока нет</div>`;
+    document.querySelectorAll(".task-row").forEach(el=>el.onclick=()=>openTask(el.dataset.id));
+    $("dbStatus").textContent="online"; $("dbFooter").textContent="подключена";
+  } catch(e) { $("dbStatus").textContent="ошибка"; $("dbFooter").textContent=e.message; }
+}
+async function openTask(id, {forceScroll = false} = {}) {
+  selectedTask=id; $("taskComposer").classList.add("hidden"); $("taskDetail").classList.remove("hidden");
+  try {
+    const task=await api(`/api/tasks/${id}`);
+    const previousCount = taskStepCounts.get(id);
+    const hasNewRunningStep = task.status === "running" && previousCount !== undefined && task.steps.length > previousCount;
+    const scrollAfterRender = forceScroll || hasNewRunningStep;
+    taskStepCounts.set(id, task.steps.length);
+    $("detailTitle").textContent=task.title;
+    $("detailMeta").textContent=`${task.node_name} · ${task.source} · ${task.status} · ${new Date(task.created_at).toLocaleString()}`;
+    $("detailSummary").textContent=task.summary||"";
+    $("stopTaskBtn").classList.toggle("hidden", !["queued","running"].includes(task.status));
+    $("followupPanel").classList.toggle("hidden", !["completed","stopped","error"].includes(task.status));
+    $("timeline").innerHTML=task.steps.map((s,index)=>`<article class="surface rounded-xl border border-soft p-4"><div class="flex justify-between"><b>Шаг ${s.step_num} · ${esc(s.tool_name||"ожидание")}</b><span class="muted text-xs">${new Date(s.timestamp).toLocaleTimeString()}</span></div>${s.model_commentary?`<p class="mt-2 text-sm">${esc(s.model_commentary)}</p>`:""}${s.tool_args?`<pre class="scrollbar mt-2 overflow-auto rounded bg-[#111] p-3 text-xs">${esc(JSON.stringify(s.tool_args,null,2))}</pre>`:""}${s.tool_result?`<p class="muted mt-2 text-sm">${esc(s.tool_result)}</p>`:""}${s.screenshot_url?`<img class="step-image mt-3 max-h-56 cursor-zoom-in rounded-lg border border-soft" src="${s.screenshot_url}" alt="Скриншот шага"${index===task.steps.length-1&&scrollAfterRender?` onload="scrollLatestStep(${forceScroll})"`:""}>`:""}</article>`).join("")||`<div class="surface rounded-xl p-4 muted">Шагов пока нет</div>`;
+    document.querySelectorAll(".step-image").forEach(img=>img.onclick=()=>{$("modalImage").src=img.src; $("imageDialog").showModal();});
+    if (scrollAfterRender) requestAnimationFrame(() => scrollLatestStep(forceScroll));
+    $("taskList").querySelectorAll(".task-row").forEach(el=>el.classList.toggle("bg-zinc-800",el.dataset.id===id));
+    updateScrollButton();
+  } catch(e) { $("detailSummary").textContent=e.message; }
+}
+$("submitTask").onclick=async()=>{
+  const title=$("taskTitle").value.trim(), node_name=$("targetNode").value;
+  if(!title||!node_name){$("composerMessage").textContent="Укажите задачу и online-узел.";return;}
+  try { const task=await api("/api/tasks",{method:"POST",body:JSON.stringify({node_name,title,source:"web",max_steps:Number($("maxSteps").value)||200})}); $("composerMessage").textContent="Задача поставлена в очередь."; $("taskTitle").value=""; await loadTasks(); await openTask(task.id); }
+  catch(e){$("composerMessage").textContent=e.message;}
+};
+$("stopTaskBtn").onclick=async()=>{if(selectedTask&&confirm("Остановить задачу на агентском узле?")){await api(`/api/tasks/${selectedTask}/stop`,{method:"POST"}); await openTask(selectedTask);}};
+$("sendFollowup").onclick=async()=>{
+  const message=$("followupMessage").value.trim();
+  if(!selectedTask||!message){$("followupError").textContent="Введите уточнение к задаче.";return;}
+  const button=$("sendFollowup"); button.disabled=true; $("followupError").textContent="";
+  try {
+    await api(`/api/tasks/${selectedTask}/followup`,{method:"POST",body:JSON.stringify({message,max_steps:Number($("followupMaxSteps").value)||20})});
+    $("followupMessage").value=""; await loadTasks(); await openTask(selectedTask,{forceScroll:true});
+  } catch(error) { $("followupError").textContent=error.message; }
+  finally { button.disabled=false; }
+};
+$("newTaskBtn").onclick=()=>{$("taskComposer").classList.remove("hidden");$("taskDetail").classList.add("hidden");selectedTask=null;};
+$("search").oninput=()=>loadTasks(); $("nodeFilter").onchange=()=>loadTasks();
+document.querySelectorAll(".tab").forEach(button=>button.onclick=()=>{
+  document.querySelectorAll(".tab").forEach(b=>b.classList.remove("active-tab")); button.classList.add("active-tab");
+  for(const id of ["workspace","live","logs"]) $(id).classList.toggle("hidden",id!==button.dataset.tab);
+  $("pageTitle").textContent=button.dataset.tab==="live"?"Живой экран":button.dataset.tab==="logs"?"Системные логи":"Новая задача / Выполнение";
+});
+async function refreshLive(){const node=nodes.find(n=>n.node_name===$("liveNode").value); if(!node){$("liveStatus").textContent="Выберите узел";return;} try{$("liveStatus").textContent=`Запрашиваю кадр с ${node.node_name}…`;const job=await api(`/api/nodes/${node.id}/screenshot`,{method:"POST"});for(let i=0;i<20;i++){const state=await api(`/api/tasks/${job.id}`);if(state.status==="completed"){ $("liveImage").src=`/api/nodes/${node.id}/screenshot?t=${Date.now()}`;$("liveStatus").textContent=`Скриншот обновлен: ${node.node_name}`;return;}if(["error","stopped"].includes(state.status))throw new Error(state.summary||state.status);await new Promise(resolve=>setTimeout(resolve,500));}$("liveStatus").textContent="Узел еще выполняет запрос скриншота";}catch(e){$("liveStatus").textContent=e.message;}}
+$("refreshScreen").onclick=refreshLive;
+$("autoRefresh").onchange=()=>{if(refreshTimer)clearInterval(refreshTimer);refreshTimer=$("autoRefresh").checked?setInterval(refreshLive,2000):null;};
+$("testClick").onclick=async()=>{const node=nodes.find(n=>n.node_name===$("liveNode").value);if(!node)return; if(!confirm(`Кликнуть на реальном экране ${node.node_name} в (${$("clickX").value}, ${$("clickY").value})?`))return; $("liveStatus").textContent=await api(`/api/nodes/${node.id}/click`,{method:"POST",body:JSON.stringify({x:Number($("clickX").value),y:Number($("clickY").value)})});};
+$("refreshLogs").onclick=async()=>{try{const result=await api("/api/logs?limit=300");$("logOutput").textContent=result.lines.join("\n");$("logOutput").scrollTop=$("logOutput").scrollHeight;}catch(e){$("logOutput").textContent=e.message;}};
+$("addNodeBtn").onclick=()=>{$("nodeToken").classList.add("hidden");$("localInstallPanel").classList.add("hidden");$("tunnelInstallPanel").classList.add("hidden");installCommand="";localInstallCommand="";$("nodeToken").textContent="";$("nodeName").value="";$("nodeDialog").showModal();};
+$("closeNodeDialog").onclick=()=>$("nodeDialog").close();
+let installCommand="", localInstallCommand="";
+function displayInstallCommand(nodeName, token, localServerUrl) {
+  const encodedName=encodeURIComponent(nodeName), encodedToken=encodeURIComponent(token);
+  const installerPath=`/install/${encodedName}?token=${encodedToken}`;
+  installCommand=`curl -fsSL "${location.origin}${installerPath}" | bash`;
+  localInstallCommand=localServerUrl?`curl -fsSL "${localServerUrl.replace(/\/$/, "")}${installerPath}" | bash`:"";
+  $("nodeToken").textContent=`Узел: ${nodeName}. Установщик содержит NODE_TOKEN. Не публикуйте команду.`;
+  $("nodeToken").classList.remove("hidden");
+  $("localInstallPanel").classList.toggle("hidden", !localInstallCommand);
+  $("tunnelInstallPanel").classList.remove("hidden");
+  $("localInstallText").textContent=localInstallCommand;
+  $("tunnelInstallText").textContent=installCommand;
+}
+async function rotateNodeToken(nodeId) {
+  try { const result=await api(`/api/nodes/${nodeId}/token`,{method:"POST"}); displayInstallCommand(result.node_name,result.token,result.public_local_url); $("nodeName").value=result.node_name; $("nodeDialog").showModal(); }
+  catch(err) { alert(`Не удалось подготовить подключение: ${err.message}`); }
+}
+$("createNode").onclick=async()=>{try{const result=await api("/api/nodes",{method:"POST",body:JSON.stringify({node_name:$("nodeName").value.trim()})});displayInstallCommand(result.node_name,result.token,result.public_local_url);await loadNodes();}catch(err){$("nodeToken").textContent=err.message;$("nodeToken").classList.remove("hidden");}};
+$("copyInstall").onclick=async()=>{await navigator.clipboard.writeText(installCommand);$("copyInstall").textContent="Скопировано";setTimeout(()=>$("copyInstall").textContent="Скопировать команду установки",1500);};
+$("copyInstall").onclick=async()=>{try{await navigator.clipboard.writeText(installCommand);}catch{const field=document.createElement("textarea");field.value=installCommand;document.body.appendChild(field);field.select();document.execCommand("copy");field.remove();}$("copyInstall").textContent="Скопировано";};
+async function copyInstallCommand(command, buttonId, label) {try{await navigator.clipboard.writeText(command);}catch{const field=document.createElement("textarea");field.value=command;document.body.appendChild(field);field.select();document.execCommand("copy");field.remove();}const button=$(buttonId);button.textContent="Скопировано";setTimeout(()=>button.textContent=label,1500);}
+$("copyInstall").onclick=()=>copyInstallCommand(installCommand,"copyInstall","Скопировать команду через туннель");
+$("copyLocalInstall").onclick=()=>copyInstallCommand(localInstallCommand,"copyLocalInstall","Скопировать локальную команду");
+$("settingsBtn").onclick=async()=>{try{const settings=await api("/api/settings");$("settingModel").value=settings.model_name;$("settingBaseUrl").value=settings.openai_base_url;$("settingMaxSteps").value=settings.max_steps;$("maxSteps").value=settings.max_steps;$("settingApiKey").value="";$("settingsStatus").textContent=settings.api_key_configured?"API key настроен на сервере.":"API key еще не настроен.";$("settingsDialog").showModal();}catch(err){alert(`Не удалось загрузить настройки: ${err.message}`);}};
+$("closeSettings").onclick=()=>$("settingsDialog").close();
+$("saveSettings").onclick=async()=>{try{const payload={model_name:$("settingModel").value.trim(),openai_base_url:$("settingBaseUrl").value.trim(),api_key:$("settingApiKey").value||null,max_steps:Number($("settingMaxSteps").value)};const result=await api("/api/settings",{method:"PUT",body:JSON.stringify(payload)});$("maxSteps").value=result.max_steps;$("settingApiKey").value="";$("settingsStatus").textContent=result.api_key_configured?"Настройки сохранены; ключ хранится только на сервере.":"Настройки сохранены, но API key не задан.";}catch(err){$("settingsStatus").textContent=err.message;}};
+document.querySelectorAll(".step-preset").forEach(button=>button.onclick=()=>$("maxSteps").value=button.dataset.steps);
+$("imageDialog").onclick=()=>$("imageDialog").close();
+loadNodes().then(loadTasks); setInterval(()=>{loadNodes();loadTasks();if(selectedTask&&!$("taskDetail").classList.contains("hidden"))openTask(selectedTask);},5000);
+</script>
+</body>
+</html>

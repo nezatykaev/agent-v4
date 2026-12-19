@@ -1,0 +1,15 @@
+.env
+.env.central
+.env.node
+api.key
+.venv/
+__pycache__/
+.pytest_cache/
+visual_driver.log
+telegram_bot.log
+mcp_server.log
+.visual_driver.pid
+.visual_driver.task
+web_panel.log
+agent_worker.log
+data/

@@ -1,0 +1,87 @@
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-visual_driver}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-visual_driver}
+      POSTGRES_DB: ${POSTGRES_DB:-visual_driver}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+    restart: unless-stopped
+
+  server:
+    build:
+      context: .
+      target: server
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-visual_driver}:${POSTGRES_PASSWORD:-visual_driver}@db:5432/${POSTGRES_DB:-visual_driver}
+      ADMIN_USERNAME: ${ADMIN_USERNAME:-admin}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
+      VLM_PROXY: ${VLM_PROXY:-}
+      SERVER_BIND_HOST: ${SERVER_BIND_HOST:-0.0.0.0}
+      SERVER_PORT: ${SERVER_PORT:-8080}
+      ARTIFACTS_DIR: ${ARTIFACTS_DIR:-/app/data/artifacts}
+      NODE_ONLINE_WINDOW_SEC: ${NODE_ONLINE_WINDOW_SEC:-60}
+      NODE_RECENT_FALLBACK_SEC: ${NODE_RECENT_FALLBACK_SEC:-180}
+      PUBLIC_LOCAL_URL: ${PUBLIC_LOCAL_URL:-}
+      AUTO_CREATE_TABLES: ${AUTO_CREATE_TABLES:-false}
+      MAX_STEPS: ${MAX_STEPS:-200}
+    ports:
+      - "${WEB_PORT:-8080}:8080"
+    volumes:
+      - ./data/artifacts:/app/data/artifacts
+      - ./.env:/app/.env
+      - ./api.key:/app/api.key
+    restart: unless-stopped
+
+  bot:
+    build:
+      context: .
+      target: server
+    entrypoint: ["python3"]
+    command: ["-m", "visual_driver.telegram_bot"]
+    depends_on:
+      server:
+        condition: service_started
+    environment:
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+      TELEGRAM_ALLOWED_USER_ID: ${TELEGRAM_ALLOWED_USER_ID:-}
+      TELEGRAM_PROXY: ${TELEGRAM_PROXY:-}
+      SERVER_URL: http://server:8080
+      PUBLIC_PANEL_URL: ${PUBLIC_PANEL_URL:-}
+      ADMIN_USERNAME: ${ADMIN_USERNAME:-admin}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
+      BOT_DEFAULT_NODE_NAME: ${BOT_DEFAULT_NODE_NAME:-}
+      NODE_RECENT_FALLBACK_SEC: ${NODE_RECENT_FALLBACK_SEC:-180}
+      MAX_STEPS: ${MAX_STEPS:-200}
+    restart: unless-stopped
+
+  headless-node:
+    build:
+      context: .
+      target: headless
+    profiles: ["headless-node"]
+    environment:
+      CONTROL_PLANE_URL: ${CONTROL_PLANE_URL:-http://server:8080}
+      AGENT_NODE_NAME: ${AGENT_NODE_NAME:-headless-node}
+      AGENT_NODE_TOKEN: ${AGENT_NODE_TOKEN:-}
+      LOCAL_OUTBOX_PATH: /app/data/outbox
+      XVFB: "1"
+    volumes:
+      - ./data/headless-outbox:/app/data/outbox
+    depends_on:
+      server:
+        condition: service_started
+    restart: unless-stopped
+
+volumes:
+  postgres_data:
