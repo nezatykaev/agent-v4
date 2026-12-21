@@ -1,4 +1,4 @@
-# AI - Visual Driver для Ubuntu 22.04
+# AI - Visual Driver для работы нейросети в вашем компьютере
 
 ии desktop-агент
 
