@@ -78,6 +78,7 @@ class Task(Base):
     stop_requested_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     task_metadata: Mapped[dict[str, Any] | None] = mapped_column("metadata", JSON_DOCUMENT, nullable=True)
+    attachments: Mapped[list[dict[str, Any]]] = mapped_column(JSON_DOCUMENT, default=list, nullable=False)
 
     node: Mapped[AgentNode] = relationship(back_populates="tasks")
     steps: Mapped[list["TaskStep"]] = relationship(
@@ -101,6 +102,7 @@ class TaskStep(Base):
     tool_result: Mapped[str | None] = mapped_column(Text, nullable=True)
     step_duration_sec: Mapped[float | None] = mapped_column(Float, nullable=True)
     screenshot_path: Mapped[str | None] = mapped_column(Text, nullable=True)
+    attachments: Mapped[list[dict[str, Any]]] = mapped_column(JSON_DOCUMENT, default=list, nullable=False)
 
     task: Mapped[Task] = relationship(back_populates="steps")
 

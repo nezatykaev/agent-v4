@@ -30,6 +30,7 @@ services:
       SERVER_BIND_HOST: ${SERVER_BIND_HOST:-0.0.0.0}
       SERVER_PORT: ${SERVER_PORT:-8080}
       ARTIFACTS_DIR: ${ARTIFACTS_DIR:-/app/data/artifacts}
+      ATTACHMENTS_DIR: ${ATTACHMENTS_DIR:-/app/data/attachments}
       NODE_ONLINE_WINDOW_SEC: ${NODE_ONLINE_WINDOW_SEC:-60}
       NODE_RECENT_FALLBACK_SEC: ${NODE_RECENT_FALLBACK_SEC:-180}
       PUBLIC_LOCAL_URL: ${PUBLIC_LOCAL_URL:-}
@@ -39,6 +40,7 @@ services:
       - "${WEB_PORT:-8080}:8080"
     volumes:
       - ./data/artifacts:/app/data/artifacts
+      - ./data/attachments:/app/data/attachments
       - ./.env:/app/.env
       - ./api.key:/app/api.key
     restart: unless-stopped

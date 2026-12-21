@@ -805,6 +805,7 @@ def test_server_decides_and_persists_node_actions(tmp_path, monkeypatch):
     monkeypatch.setenv("ADMIN_PASSWORD", "decision-test-password")
     monkeypatch.setenv("AUTO_CREATE_TABLES", "true")
     monkeypatch.setenv("ARTIFACTS_DIR", str(tmp_path / "artifacts"))
+    monkeypatch.setenv("ATTACHMENTS_DIR", str(tmp_path / "attachments"))
     monkeypatch.setenv("OPENAI_BASE_URL", "https://generativelanguage.googleapis.com/v1beta/openai/")
     monkeypatch.setenv("MODEL_NAME", "test-model")
     monkeypatch.setattr("visual_driver.web_panel.load_api_key", lambda: "server-only-test-key")
@@ -848,8 +849,21 @@ def test_server_decides_and_persists_node_actions(tmp_path, monkeypatch):
         node_headers = {"Authorization": f"Bearer {node_result['token']}"}
         client.post("/api/agents/register", headers=node_headers,
                     json={"node_name": "дом1", "hostname": "desktop"})
+        ref = BytesIO()
+        Image.new("RGB", (1400, 700), "#d04050").save(ref, format="PNG")
+        uploaded = client.post("/api/attachments/upload", auth=admin,
+                               files=[("files", ("reference.png", ref.getvalue(), "image/png")),
+                                      ("files", ("reference-copy.png", ref.getvalue(), "image/png"))])
+        assert uploaded.status_code == 200
+        refs = uploaded.json()["files"]
+        assert len(refs) == 2
+        served = client.get(refs[0]["url"], auth=admin)
+        assert served.status_code == 200
+        with Image.open(BytesIO(served.content)) as optimized:
+            assert optimized.size == (1280, 640)
         created = client.post("/api/tasks", auth=admin,
-                              json={"node_name": "дом1", "title": "Открой окно", "max_steps": 3}).json()
+                              json={"node_name": "дом1", "title": "Открой окно", "max_steps": 3,
+                                    "attachments": refs}).json()
         polled = client.get("/api/node/poll", headers=node_headers).json()
         assert polled["id"] == created["id"]
         screenshot = BytesIO()
@@ -907,7 +921,10 @@ def test_server_decides_and_persists_node_actions(tmp_path, monkeypatch):
         assert sum(
             1 for message in history_request["messages"] if isinstance(message.get("content"), list)
             for part in message["content"] if part.get("type") == "image_url"
-        ) == 1
+        ) == 3
+        request_text = json.dumps(history_request["messages"], ensure_ascii=False)
+        assert request_text.count("Референсное изображение от пользователя") == 2
+        assert "Текущий скриншот экрана узла" in request_text
         validation_messages = json.dumps(model_requests[4]["messages"], ensure_ascii=False)
         assert "клик почти совпадает с двумя предыдущими" in validation_messages
         assert "call-3" in validation_messages
@@ -917,7 +934,7 @@ def test_server_decides_and_persists_node_actions(tmp_path, monkeypatch):
         image_parts = [part for message in gemini_request["messages"]
                        if isinstance(message.get("content"), list) for part in message["content"]
                        if part.get("type") == "image_url"]
-        assert len(image_parts) == 1
+        assert len(image_parts) == 3
         assert "detail" not in image_parts[0]["image_url"]
 
         def assert_clean_gemini_schema(value):
@@ -933,6 +950,7 @@ def test_server_decides_and_persists_node_actions(tmp_path, monkeypatch):
         assert_clean_gemini_schema(gemini_request["tools"])
 
         details = client.get(f"/api/tasks/{created['id']}", auth=admin).json()
+        assert len(details["attachments"]) == 2
         assert details["status"] == "completed"
         assert details["summary"] == "Готово"
         assert [step["tool_name"] for step in details["steps"]] == [
@@ -963,7 +981,7 @@ def test_server_decides_and_persists_node_actions(tmp_path, monkeypatch):
         assert sum(
             1 for message in followup_messages if isinstance(message.get("content"), list)
             for part in message["content"] if part.get("type") == "image_url"
-        ) == 1
+        ) == 3
         details = client.get(f"/api/tasks/{created['id']}", auth=admin).json()
         assert [step["tool_name"] for step in details["steps"]] == [
             "rate_limit_wait", "click", "click", "task_completed", "user_followup", "task_completed",
@@ -973,6 +991,231 @@ def test_server_decides_and_persists_node_actions(tmp_path, monkeypatch):
         })
         assert custom_limit.status_code == 201
         assert custom_limit.json()["max_steps"] == 3000
+
+
+def test_server_retries_transient_503_and_persists_wait_step(tmp_path, monkeypatch):
+    from io import BytesIO
+
+    from fastapi.testclient import TestClient
+    from sqlalchemy import create_engine
+    from sqlalchemy.pool import StaticPool
+
+    from visual_driver.web_panel import create_app
+
+    monkeypatch.setenv("ADMIN_USERNAME", "retry-admin")
+    monkeypatch.setenv("ADMIN_PASSWORD", "retry-test-password")
+    monkeypatch.setenv("AUTO_CREATE_TABLES", "true")
+    monkeypatch.setenv("ARTIFACTS_DIR", str(tmp_path / "artifacts"))
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://provider.example/v1")
+    monkeypatch.setenv("MODEL_NAME", "test-model")
+    monkeypatch.setattr("visual_driver.web_panel.load_api_key", lambda: "test-key")
+    monkeypatch.setattr("visual_driver.web_panel.time.sleep", lambda seconds: pauses.append(seconds))
+
+    call = SimpleNamespace(
+        id="retry-call", function=SimpleNamespace(name="task_completed", arguments='{"summary":"Готово"}'),
+        model_dump=lambda exclude_none=True: {
+            "id": "retry-call", "type": "function",
+            "function": {"name": "task_completed", "arguments": '{"summary":"Готово"}'},
+        },
+    )
+    completion = SimpleNamespace(choices=[SimpleNamespace(
+        message=SimpleNamespace(content=None, tool_calls=[call])
+    )])
+    transient_error = RuntimeError("HTTP 503 UNAVAILABLE: high demand")
+    transient_error.status_code = 503
+    transient_error.response = SimpleNamespace(status_code=503, headers={}, text="UNAVAILABLE: high demand")
+    calls, pauses = [], []
+
+    def complete(_client, _request):
+        calls.append(True)
+        if len(calls) == 1:
+            raise transient_error
+        return completion
+
+    monkeypatch.setattr("visual_driver.web_panel._create_completion", complete)
+    monkeypatch.setattr("visual_driver.web_panel.OpenAI", lambda **_kwargs: object())
+    engine = create_engine("sqlite+pysqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    with TestClient(create_app(engine)) as client:
+        auth = ("retry-admin", "retry-test-password")
+        node = client.post("/api/nodes", auth=auth, json={"node_name": "retry-node"}).json()
+        headers = {"Authorization": f"Bearer {node['token']}"}
+        client.post("/api/agents/register", headers=headers,
+                    json={"node_name": "retry-node", "hostname": "test"})
+        task = client.post("/api/tasks", auth=auth,
+                           json={"node_name": "retry-node", "title": "Выполни тест"}).json()
+        client.get("/api/node/poll", headers=headers)
+        screenshot = BytesIO()
+        Image.new("RGB", (100, 80), "#334455").save(screenshot, format="JPEG")
+        result = client.post(f"/api/node/tasks/{task['id']}/decide", headers=headers, json={
+            "request_id": "retry-request",
+            "base64_image": base64.b64encode(screenshot.getvalue()).decode("ascii"),
+            "resolution": {"width": 100, "height": 80},
+        })
+        assert result.status_code == 200
+        assert result.json()["action_type"] == "task_completed"
+        details = client.get(f"/api/tasks/{task['id']}", auth=auth).json()
+
+    assert len(calls) == 2
+    assert pauses == [3]
+    retry_step = next(step for step in details["steps"] if step["tool_name"] == "api_retry_wait")
+    assert retry_step["model_commentary"] == (
+        "Попытка 1/10: сервер модели занят (HTTP 503), повтор через 3 сек..."
+    )
+    assert details["status"] == "completed"
+
+
+def test_server_retries_ten_times_then_uses_fallback_model(tmp_path, monkeypatch):
+    from io import BytesIO
+
+    from fastapi.testclient import TestClient
+    from sqlalchemy import create_engine
+    from sqlalchemy.pool import StaticPool
+
+    from visual_driver.web_panel import create_app
+
+    monkeypatch.setenv("ADMIN_USERNAME", "fallback-admin")
+    monkeypatch.setenv("ADMIN_PASSWORD", "fallback-test-password")
+    monkeypatch.setenv("AUTO_CREATE_TABLES", "true")
+    monkeypatch.setenv("ARTIFACTS_DIR", str(tmp_path / "artifacts"))
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://provider.example/v1")
+    monkeypatch.setenv("MODEL_NAME", "gemini-3.8-flash")
+    monkeypatch.setenv("FALLBACK_MODEL_NAME", "gemini-3.5-flash-lite")
+    monkeypatch.setattr("visual_driver.web_panel.load_api_key", lambda: "test-key")
+
+    delays = (3, 5, 8, 12, 15, 20, 25, 30, 40, 50)
+    pauses, requested_models = [], []
+    monkeypatch.setattr("visual_driver.web_panel.time.sleep", lambda seconds: pauses.append(seconds))
+    call = SimpleNamespace(
+        id="fallback-call", function=SimpleNamespace(name="task_completed", arguments='{"summary":"Готово"}'),
+        model_dump=lambda exclude_none=True: {
+            "id": "fallback-call", "type": "function",
+            "function": {"name": "task_completed", "arguments": '{"summary":"Готово"}'},
+        },
+    )
+    completion = SimpleNamespace(choices=[SimpleNamespace(
+        message=SimpleNamespace(content=None, tool_calls=[call])
+    )])
+    overloaded = RuntimeError("HTTP 503 UNAVAILABLE: high demand")
+    overloaded.status_code = 503
+    overloaded.response = SimpleNamespace(status_code=503, headers={}, text="UNAVAILABLE: high demand")
+
+    def complete(_client, request):
+        requested_models.append(request["model"])
+        if request["model"] == "gemini-3.8-flash":
+            raise overloaded
+        return completion
+
+    monkeypatch.setattr("visual_driver.web_panel._create_completion", complete)
+    monkeypatch.setattr("visual_driver.web_panel.OpenAI", lambda **_kwargs: object())
+    engine = create_engine("sqlite+pysqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    with TestClient(create_app(engine)) as client:
+        auth = ("fallback-admin", "fallback-test-password")
+        node = client.post("/api/nodes", auth=auth, json={"node_name": "fallback-node"}).json()
+        headers = {"Authorization": f"Bearer {node['token']}"}
+        client.post("/api/agents/register", headers=headers,
+                    json={"node_name": "fallback-node", "hostname": "test"})
+        task = client.post("/api/tasks", auth=auth,
+                           json={"node_name": "fallback-node", "title": "Выполни тест"}).json()
+        client.get("/api/node/poll", headers=headers)
+        screenshot = BytesIO()
+        Image.new("RGB", (100, 80), "#334455").save(screenshot, format="JPEG")
+        result = client.post(f"/api/node/tasks/{task['id']}/decide", headers=headers, json={
+            "request_id": "fallback-request",
+            "base64_image": base64.b64encode(screenshot.getvalue()).decode("ascii"),
+            "resolution": {"width": 100, "height": 80},
+        })
+        assert result.status_code == 200
+        assert result.json()["action_type"] == "task_completed"
+        details = client.get(f"/api/tasks/{task['id']}", auth=auth).json()
+
+    assert requested_models == ["gemini-3.8-flash"] * 11 + ["gemini-3.5-flash-lite"]
+    assert pauses == list(delays)
+    retry_steps = [step for step in details["steps"] if step["tool_name"] == "api_retry_wait"]
+    assert len(retry_steps) == 10
+    assert "Попытка 3/10" in retry_steps[2]["model_commentary"]
+    assert "8 сек" in retry_steps[2]["model_commentary"]
+    assert any(step["tool_name"] == "api_fallback" for step in details["steps"])
+    assert details["status"] == "completed"
+
+
+def test_ollama_local_vision_request_uses_clean_tools_and_long_timeout(tmp_path, monkeypatch):
+    from io import BytesIO
+
+    from fastapi.testclient import TestClient
+    from sqlalchemy import create_engine
+    from sqlalchemy.pool import StaticPool
+
+    from visual_driver.web_panel import create_app
+
+    monkeypatch.setenv("ADMIN_USERNAME", "ollama-admin")
+    monkeypatch.setenv("ADMIN_PASSWORD", "ollama-test-password")
+    monkeypatch.setenv("AUTO_CREATE_TABLES", "true")
+    monkeypatch.setenv("ARTIFACTS_DIR", str(tmp_path / "artifacts"))
+    monkeypatch.setenv("OPENAI_BASE_URL", "http://localhost:11434/v1")
+    monkeypatch.setenv("MODEL_NAME", "qwen2.5vl:32b")
+    monkeypatch.setattr("visual_driver.web_panel.load_api_key", lambda: "ollama-test-key")
+
+    call = SimpleNamespace(
+        id="ollama-call", function=SimpleNamespace(name="task_completed", arguments='{"summary":"Готово"}'),
+        model_dump=lambda exclude_none=True: {
+            "id": "ollama-call", "type": "function",
+            "function": {"name": "task_completed", "arguments": '{"summary":"Готово"}'},
+        },
+    )
+    response = SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=None, tool_calls=[call]))])
+    completion_requests, client_options, http_options = [], {}, {}
+    monkeypatch.setattr("visual_driver.web_panel._create_completion",
+                        lambda _client, request: completion_requests.append(request) or response)
+
+    class FakeHttpClient:
+        def __init__(self, **kwargs):
+            http_options.update(kwargs)
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr("visual_driver.web_panel.httpx.Client", FakeHttpClient)
+    monkeypatch.setattr("visual_driver.web_panel.OpenAI", lambda **kwargs: client_options.update(kwargs) or object())
+    engine = create_engine("sqlite+pysqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    with TestClient(create_app(engine)) as client:
+        auth = ("ollama-admin", "ollama-test-password")
+        node = client.post("/api/nodes", auth=auth, json={"node_name": "ollama-node"}).json()
+        headers = {"Authorization": f"Bearer {node['token']}"}
+        client.post("/api/agents/register", headers=headers,
+                    json={"node_name": "ollama-node", "hostname": "test"})
+        task = client.post("/api/tasks", auth=auth,
+                           json={"node_name": "ollama-node", "title": "Проверь интерфейс"}).json()
+        client.get("/api/node/poll", headers=headers)
+        image = BytesIO()
+        Image.new("RGB", (120, 80), "#223344").save(image, format="JPEG")
+        encoded = base64.b64encode(image.getvalue()).decode("ascii")
+        result = client.post(f"/api/node/tasks/{task['id']}/decide", headers=headers, json={
+            "request_id": "ollama-request", "base64_image": encoded,
+            "resolution": {"width": 120, "height": 80},
+        })
+        assert result.status_code == 200
+        assert result.json()["action_type"] == "task_completed"
+
+    assert client_options["base_url"] == "http://localhost:11434/v1"
+    assert client_options["timeout"] == 180.0
+    assert http_options["timeout"].read == 180.0
+    assert http_options["timeout"].connect == 10.0
+    request = completion_requests[0]
+    image_parts = [part for message in request["messages"] if isinstance(message.get("content"), list)
+                   for part in message["content"] if part.get("type") == "image_url"]
+    assert len(image_parts) == 1
+    assert "detail" not in image_parts[0]["image_url"]
+
+    def assert_clean_schema(value):
+        if isinstance(value, dict):
+            assert "title" not in value and "default" not in value
+            for nested in value.values():
+                assert_clean_schema(nested)
+        elif isinstance(value, list):
+            for nested in value:
+                assert_clean_schema(nested)
+
+    assert_clean_schema(request["tools"])
 
 
 def test_server_settings_save_api_key_only_to_server_files(tmp_path, monkeypatch):
@@ -994,18 +1237,21 @@ def test_server_settings_save_api_key_only_to_server_files(tmp_path, monkeypatch
         auth = ("settings-admin", "settings-test-password")
         saved = client.put("/api/settings", auth=auth, json={
             "model_name": "vision-test-model",
+            "fallback_model_name": "gemini-3.5-flash-lite",
             "openai_base_url": "https://vlm.example.test/v1",
             "api_key": "server-secret-test-key",
         })
         assert saved.status_code == 200
         assert saved.json() == {
             "model_name": "vision-test-model",
+            "fallback_model_name": "gemini-3.5-flash-lite",
             "openai_base_url": "https://vlm.example.test/v1",
             "api_key_configured": True,
             "max_steps": 200,
         }
         assert (tmp_path / "api.key").read_text().strip() == "server-secret-test-key"
         assert "OPENAI_API_KEY" not in (tmp_path / ".env").read_text()
+        assert 'FALLBACK_MODEL_NAME="gemini-3.5-flash-lite"' in (tmp_path / ".env").read_text()
         assert oct((tmp_path / "api.key").stat().st_mode & 0o777) == "0o600"
 
 

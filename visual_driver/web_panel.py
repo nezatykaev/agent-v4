@@ -24,7 +24,7 @@ from typing import Any, Literal
 from urllib.parse import urlsplit
 
 from dotenv import load_dotenv
-from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response, status
+from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, Response, UploadFile, status
 from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse, StreamingResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials, HTTPBearer, HTTPAuthorizationCredentials
 import httpx
@@ -54,6 +54,8 @@ logger = logging.getLogger(__name__)
 basic_auth = HTTPBasic(auto_error=False)
 bearer_auth = HTTPBearer(auto_error=False)
 MAX_SCREENSHOT_BYTES = 8 * 1024 * 1024
+MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024
+MAX_ATTACHMENTS = 10
 
 
 def _task_step_history(steps: list[TaskStep]) -> str:
@@ -289,6 +291,7 @@ class TaskCreate(BaseModel):
     title: str = Field(min_length=1, max_length=10000)
     source: Literal["web", "cli", "telegram", "mcp"] = "web"
     max_steps: int | None = Field(default=None, ge=1, le=10000)
+    attachments: list[dict[str, Any]] = Field(default_factory=list, max_length=MAX_ATTACHMENTS)
 
 
 class NodeClick(BaseModel):
@@ -331,10 +334,12 @@ class NodeActionResult(BaseModel):
 class TaskFollowup(BaseModel):
     message: str = Field(min_length=1, max_length=10000)
     max_steps: int | None = Field(default=None, ge=1, le=10000)
+    attachments: list[dict[str, Any]] = Field(default_factory=list, max_length=MAX_ATTACHMENTS)
 
 
 class ServerSettingsUpdate(BaseModel):
     model_name: str = Field(min_length=1, max_length=128)
+    fallback_model_name: str = Field(default="", max_length=128)
     openai_base_url: str = Field(min_length=8, max_length=2048)
     api_key: str | None = Field(default=None, max_length=4096)
     max_steps: int = Field(default=200, ge=1, le=10000)
@@ -439,6 +444,22 @@ def _model_status_code(error: Exception) -> int | None:
         return None
 
 
+def _is_transient_vlm_error(error: Exception) -> bool:
+    """Recognize temporary provider overloads and transport failures."""
+    if _model_status_code(error) in {502, 503, 504}:
+        return True
+    if "high demand" in f"{error} {_model_error_body(error)}".lower():
+        return True
+    current: BaseException | None = error
+    visited: set[int] = set()
+    while current is not None and id(current) not in visited:
+        visited.add(id(current))
+        if isinstance(current, (httpx.TransportError, ConnectionError, TimeoutError)):
+            return True
+        current = current.__cause__ or current.__context__
+    return False
+
+
 def _rate_limit_retry_seconds(error: Exception, default: float = 40.0) -> float:
     """Read Google retryDelay/Retry-After hints, falling back to 40 seconds."""
     response = getattr(error, "response", None)
@@ -471,11 +492,25 @@ def _configured_vlm_proxy() -> str | None:
     return proxy
 
 
+def _uses_ollama(base_url: str, model_name: str) -> bool:
+    """Detect Ollama endpoints and common local vision model names."""
+    parsed = urlsplit(base_url)
+    try:
+        local_port = parsed.port == 11434
+    except ValueError:
+        local_port = False
+    return local_port or any(
+        marker in f"{base_url} {model_name}".lower()
+        for marker in ("ollama", "qwen", "gemma")
+    )
+
+
 def create_app(engine_override=None) -> FastAPI:
     """Build an app instance; tests can inject an isolated SQLite engine."""
     engine = engine_override or make_engine()
     session_factory = make_session_factory(engine)
     artifact_root = Path(os.getenv("ARTIFACTS_DIR", str(PROJECT_ROOT / "data" / "artifacts"))).resolve()
+    attachment_root = Path(os.getenv("ATTACHMENTS_DIR", str(PROJECT_ROOT / "data" / "attachments"))).resolve()
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -487,6 +522,7 @@ def create_app(engine_override=None) -> FastAPI:
     app.state.engine = engine
     app.state.session_factory = session_factory
     app.state.artifact_root = artifact_root
+    app.state.attachment_root = attachment_root
 
     def get_db(request: Request):
         db = request.app.state.session_factory()
@@ -551,6 +587,7 @@ def create_app(engine_override=None) -> FastAPI:
             "finished_at": task.finished_at.isoformat() if task.finished_at else None,
             "duration_sec": task.duration_sec, "summary": task.summary,
             "stop_requested": task.stop_requested_at is not None,
+            "attachments": task.attachments or [],
         }
         if include_steps:
             data["steps"] = [{
@@ -559,6 +596,7 @@ def create_app(engine_override=None) -> FastAPI:
                 "tool_args": step.tool_args or {}, "tool_result": step.tool_result,
                 "step_duration_sec": step.step_duration_sec,
                 "screenshot_url": f"/api/tasks/{task.id}/steps/{step.step_num}/screenshot" if step.screenshot_path else None,
+                "attachments": step.attachments or [],
             } for step in task.steps]
         return data
 
@@ -574,6 +612,64 @@ def create_app(engine_override=None) -> FastAPI:
         except SQLAlchemyError:
             logger.exception("Database health check failed")
             return {"status": "degraded", "database": "unavailable"}
+
+    @app.post("/api/attachments/upload")
+    async def upload_attachments(files: list[UploadFile] = File(...),
+                                 _: str = Depends(require_admin)) -> dict[str, Any]:
+        if not files or len(files) > MAX_ATTACHMENTS:
+            raise HTTPException(status_code=422, detail=f"Можно загрузить от 1 до {MAX_ATTACHMENTS} изображений")
+        attachment_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        result = []
+        for upload in files:
+            if upload.content_type not in {"image/png", "image/jpeg", "image/webp"}:
+                raise HTTPException(status_code=415, detail="Поддерживаются PNG, JPEG и WebP")
+            raw = await upload.read(MAX_ATTACHMENT_BYTES + 1)
+            if len(raw) > MAX_ATTACHMENT_BYTES:
+                raise HTTPException(status_code=413, detail="Изображение превышает 10 МБ")
+            try:
+                with Image.open(BytesIO(raw)) as source:
+                    actual_format = source.format
+                    source.verify()
+                format_info = {"PNG": ("image/png", ".png"), "JPEG": ("image/jpeg", ".jpg"),
+                               "WEBP": ("image/webp", ".webp")}.get(actual_format)
+                if format_info is None or format_info[0] != upload.content_type:
+                    raise ValueError("Content type mismatch")
+                with Image.open(BytesIO(raw)) as source:
+                    image = source.convert("RGBA" if actual_format == "PNG" else "RGB")
+                    image.thumbnail((1280, 1280), Image.Resampling.LANCZOS)
+                    output = BytesIO()
+                    image.save(output, format=actual_format, optimize=True)
+            except Exception as exc:
+                raise HTTPException(status_code=415, detail="Файл не является корректным PNG, JPEG или WebP") from exc
+            file_id = str(uuid.uuid4())
+            filename = Path(upload.filename or "image" + format_info[1]).name[:255]
+            target = attachment_root / f"{file_id}{format_info[1]}"
+            target.write_bytes(output.getvalue())
+            os.chmod(target, 0o600)
+            result.append({"id": file_id, "filename": filename, "url": f"/api/attachments/{file_id}",
+                           "path": f"data/attachments/{target.name}"})
+        return {"files": result}
+
+    @app.get("/api/attachments/{file_id}")
+    def get_attachment(file_id: uuid.UUID, _: str = Depends(require_admin)) -> FileResponse:
+        matches = list(attachment_root.glob(f"{file_id}.*"))
+        if not matches or not matches[0].is_file():
+            raise HTTPException(status_code=404, detail="Изображение не найдено")
+        return FileResponse(matches[0])
+
+    def validate_attachments(attachments: list[dict[str, Any]]) -> list[dict[str, str]]:
+        validated = []
+        for item in attachments:
+            try:
+                file_id = uuid.UUID(str(item["id"]))
+            except (KeyError, ValueError, TypeError) as exc:
+                raise HTTPException(status_code=422, detail="Некорректное вложение") from exc
+            matches = list(attachment_root.glob(f"{file_id}.*"))
+            if not matches or item.get("url") != f"/api/attachments/{file_id}":
+                raise HTTPException(status_code=422, detail="Загруженное изображение не найдено")
+            validated.append({"id": str(file_id), "filename": str(item.get("filename", "image"))[:255],
+                              "url": f"/api/attachments/{file_id}", "path": f"data/attachments/{matches[0].name}"})
+        return validated
 
     @app.get("/api/nodes")
     def list_nodes(_: str = Depends(require_admin), db: Session = Depends(get_db)) -> list[dict[str, Any]]:
@@ -608,6 +704,7 @@ def create_app(engine_override=None) -> FastAPI:
     def get_server_settings(_: str = Depends(require_admin)) -> dict[str, Any]:
         return {
             "model_name": os.getenv("MODEL_NAME", "gemini-3.5-flash-lite"),
+            "fallback_model_name": os.getenv("FALLBACK_MODEL_NAME", ""),
             "openai_base_url": os.getenv(
                 "OPENAI_BASE_URL", "https://generativelanguage.googleapis.com/v1beta/openai/"
             ),
@@ -618,8 +715,9 @@ def create_app(engine_override=None) -> FastAPI:
     @app.put("/api/settings")
     def update_server_settings(payload: ServerSettingsUpdate, _: str = Depends(require_admin)) -> dict[str, Any]:
         model_name = payload.model_name.strip()
+        fallback_model_name = payload.fallback_model_name.strip()
         base_url = payload.openai_base_url.strip()
-        if any(char in model_name + base_url for char in "\r\n\x00"):
+        if any(char in model_name + fallback_model_name + base_url for char in "\r\n\x00"):
             raise HTTPException(status_code=422, detail="Настройки не должны содержать перевод строки")
         parsed_base_url = urlsplit(base_url)
         if parsed_base_url.scheme not in {"http", "https"} or not parsed_base_url.netloc:
@@ -629,9 +727,11 @@ def create_app(engine_override=None) -> FastAPI:
         with settings_lock:
             try:
                 write_dotenv_setting(env_path, "MODEL_NAME", model_name)
+                write_dotenv_setting(env_path, "FALLBACK_MODEL_NAME", fallback_model_name)
                 write_dotenv_setting(env_path, "OPENAI_BASE_URL", base_url)
                 write_dotenv_setting(env_path, "MAX_STEPS", str(payload.max_steps))
                 os.environ["MODEL_NAME"] = model_name
+                os.environ["FALLBACK_MODEL_NAME"] = fallback_model_name
                 os.environ["OPENAI_BASE_URL"] = base_url
                 os.environ["MAX_STEPS"] = str(payload.max_steps)
                 if payload.api_key and payload.api_key.strip():
@@ -910,6 +1010,24 @@ echo "Логи: journalctl --user -u visual-driver-node -f"
         if not messages:
             messages = [{"role": "system", "content": SYSTEM_PROMPT},
                         {"role": "user", "content": task.title}]
+        for message in messages:
+            content = message.get("content")
+            if message.get("role") != "user" or not isinstance(content, list):
+                continue
+            cleaned = []
+            skip_image = False
+            for part in content:
+                if skip_image and isinstance(part, dict) and part.get("type") == "image_url":
+                    skip_image = False
+                    continue
+                skip_image = False
+                if isinstance(part, dict) and part.get("type") == "text" and str(part.get("text", "")).startswith(
+                    "Референсное изображение от пользователя (пример целевого элемента/интерфейса):"
+                ):
+                    skip_image = True
+                    continue
+                cleaned.append(part)
+            message["content"] = cleaned
         pending_call_id = state.get("pending_call_id")
         if pending_call_id:
             previous_result = payload.last_tool_result
@@ -922,9 +1040,11 @@ echo "Логи: journalctl --user -u visual-driver-node -f"
                 "role": "tool", "tool_call_id": pending_call_id,
                 "content": json.dumps(previous_result, ensure_ascii=False, default=str),
             })
-        image_url: dict[str, str] = {"url": f"data:image/jpeg;base64,{payload.base64_image}"}
+        model = os.getenv("MODEL_NAME", "gemini-3.5-flash-lite")
         is_gemini = "googleapis.com" in base_url.lower()
-        if not is_gemini:
+        is_ollama = _uses_ollama(base_url, model)
+        image_url: dict[str, str] = {"url": f"data:image/jpeg;base64,{payload.base64_image}"}
+        if not is_gemini and not is_ollama:
             image_url["detail"] = "high"
         image_parts: list[dict[str, Any]] = []
         dimensions = payload.resolution
@@ -933,6 +1053,27 @@ echo "Логи: journalctl --user -u visual-driver-node -f"
         history_text = _task_step_history(previous_steps)
         image_parts.append({"type": "text", "text": history_text})
         image_parts.append({"type": "text", "text": f"Сейчас шаг {step_num}. Учти историю и результат каждого действия; выбери следующее действие, не повторяй без причины уже выполненные клики."})
+        reference_attachments = list(task.attachments or [])
+        latest_followup = next((item for item in reversed(previous_steps)
+                                if item.tool_name == "user_followup"), None)
+        if latest_followup:
+            reference_attachments.extend(latest_followup.attachments or [])
+        for attachment in reference_attachments:
+            stored_path = (attachment_root / Path(str(attachment.get("path", "")).replace("\\", "/")).name).resolve()
+            if attachment_root not in stored_path.parents:
+                continue
+            try:
+                reference_bytes = stored_path.read_bytes()
+            except OSError:
+                logger.warning("Не найден пользовательский референс %s", stored_path)
+                continue
+            mime_type = {".png": "image/png", ".jpg": "image/jpeg", ".webp": "image/webp"}.get(
+                stored_path.suffix.lower(), "image/jpeg"
+            )
+            image_parts.extend([
+                {"type": "text", "text": "Референсное изображение от пользователя (пример целевого элемента/интерфейса):"},
+                {"type": "image_url", "image_url": {"url": f"data:{mime_type};base64,{base64.b64encode(reference_bytes).decode('ascii')}"}},
+            ])
         stagnant_click_streak, stagnant_click_args = _two_clicks_stagnant(
             previous_steps, image_bytes, artifact_root
         )
@@ -955,7 +1096,7 @@ echo "Логи: journalctl --user -u visual-driver-node -f"
             vlm_image = annotated_image
         image_url["url"] = f"data:image/jpeg;base64,{base64.b64encode(vlm_image).decode('ascii')}"
         image_parts.append({"type": "text", "text": (
-            f"Текущий экран, шаг {step_num}. Разрешение: "
+            f"Текущий скриншот экрана узла: шаг {step_num}. Разрешение: "
             f"{dimensions.get('width', '?')}x{dimensions.get('height', '?')}."
         )})
         if payload.windows:
@@ -964,49 +1105,96 @@ echo "Логи: journalctl --user -u visual-driver-node -f"
         messages.append({"role": "user", "content": image_parts})
         trim_old_images(messages, keep=1)
         _trim_previous_step_summaries(messages)
-        model = os.getenv("MODEL_NAME", "gemini-3.5-flash-lite")
         task.lease_expires_at = utc_now() + timedelta(seconds=300)
         node.status = "busy"
         node.last_seen_at = utc_now()
         db.commit()
         completion_request: dict[str, Any] = {
             "model": model, "messages": messages,
-            "tools": get_openai_tools(for_gemini=is_gemini),
+            "tools": get_openai_tools(for_gemini=is_gemini or is_ollama),
             "tool_choice": "auto" if is_gemini else "required",
         }
         if not is_gemini:
             completion_request["parallel_tool_calls"] = False
         http_client: httpx.Client | None = None
         try:
+            request_timeout = 180.0 if is_ollama else 90.0
             http_client = httpx.Client(
                 proxy=_configured_vlm_proxy(),
-                timeout=httpx.Timeout(90.0, connect=10.0),
+                timeout=httpx.Timeout(request_timeout, connect=10.0),
             )
-            client = OpenAI(api_key=api_key, base_url=base_url, timeout=90.0, http_client=http_client)
+            client = OpenAI(api_key=api_key, base_url=base_url,
+                            timeout=request_timeout, http_client=http_client)
             rejected_clicks = 0
             wait_notices: list[str] = []
+            rate_limit_retries = 0
+            transient_retries = 0
+            fallback_model_name = os.getenv("FALLBACK_MODEL_NAME", "").strip()
+            fallback_attempted = False
+            retry_delays = (3, 5, 8, 12, 15, 20, 25, 30, 40, 50)
             while True:
-                completion_request["messages"] = messages
-                for attempt in range(3):
+                while True:
+                    completion_request["messages"] = messages
                     try:
                         completion = _create_completion(client, completion_request)
                         break
                     except Exception as api_error:
-                        if _model_status_code(api_error) != 429 or attempt == 2:
-                            raise
-                        wait_seconds = min(90.0, _rate_limit_retry_seconds(api_error))
-                        notice = (
-                            f"Превышена квота токенов API. Ожидание сброса лимита: "
-                            f"{wait_seconds:g} сек. (повтор {attempt + 1}/2)."
-                        )
-                        wait_notices.append(notice)
-                        logger.warning("Задача %s: %s", task_id, notice)
-                        step.tool_name = "rate_limit_wait"
-                        step.model_commentary = "\n".join(wait_notices)
-                        step.tool_result = step.model_commentary
-                        task.lease_expires_at = utc_now() + timedelta(seconds=max(300, wait_seconds + 120))
-                        db.commit()
-                        time.sleep(wait_seconds)
+                        status_code = _model_status_code(api_error)
+                        if status_code == 429 and rate_limit_retries < 2:
+                            rate_limit_retries += 1
+                            wait_seconds = min(90.0, _rate_limit_retry_seconds(api_error))
+                            notice = (
+                                f"Превышена квота токенов API. Ожидание сброса лимита: "
+                                f"{wait_seconds:g} сек. (повтор {rate_limit_retries}/2)."
+                            )
+                            wait_notices.append(notice)
+                            logger.warning("Задача %s: %s", task_id, notice)
+                            step.tool_name = "rate_limit_wait"
+                            step.model_commentary = "\n".join(wait_notices)
+                            step.tool_result = step.model_commentary
+                            task.lease_expires_at = utc_now() + timedelta(seconds=max(300, wait_seconds + 120))
+                            db.commit()
+                            time.sleep(wait_seconds)
+                            continue
+                        if _is_transient_vlm_error(api_error) and transient_retries < len(retry_delays):
+                            wait_seconds = retry_delays[transient_retries]
+                            retry_number = transient_retries + 1
+                            transient_retries += 1
+                            status_label = f"HTTP {status_code}" if status_code else "обрыв соединения"
+                            notice = (
+                                f"Попытка {retry_number}/10: сервер модели занят ({status_label}), "
+                                f"повтор через {wait_seconds} сек..."
+                            )
+                            logger.warning("Задача %s: %s", task_id, notice)
+                            step.tool_name = "api_retry_wait"
+                            step.model_commentary = notice
+                            step.tool_result = notice
+                            task.lease_expires_at = utc_now() + timedelta(seconds=max(300, wait_seconds + 120))
+                            db.commit()
+                            time.sleep(wait_seconds)
+                            step_num += 1
+                            step = TaskStep(task_id=task.id, step_num=step_num)
+                            db.add(step)
+                            continue
+                        if (_is_transient_vlm_error(api_error) and not fallback_attempted
+                                and fallback_model_name and fallback_model_name != model):
+                            fallback_attempted = True
+                            model = fallback_model_name
+                            completion_request["model"] = model
+                            notice = (
+                                f"Основная модель исчерпала 10 повторов; переключаю текущий шаг "
+                                f"на резервную модель {model}."
+                            )
+                            logger.warning("Задача %s: %s", task_id, notice)
+                            step.tool_name = "api_fallback"
+                            step.model_commentary = notice
+                            step.tool_result = notice
+                            db.commit()
+                            step_num += 1
+                            step = TaskStep(task_id=task.id, step_num=step_num)
+                            db.add(step)
+                            continue
+                        raise
                 model_message = completion.choices[0].message
                 db.refresh(task)
                 if task.stop_requested_at is not None:
@@ -1306,7 +1494,8 @@ echo "Логи: journalctl --user -u visual-driver-node -f"
         max_steps = payload.max_steps or int(os.getenv("MAX_STEPS", "200"))
         task = Task(node_id=node.id, source=payload.source, title=payload.title,
                     requested_by=username, max_steps=max_steps,
-                    task_metadata={"max_steps": max_steps})
+                    task_metadata={"max_steps": max_steps},
+                    attachments=validate_attachments(payload.attachments))
         db.add(task)
         db.commit()
         db.refresh(task)
@@ -1400,6 +1589,7 @@ echo "Логи: journalctl --user -u visual-driver-node -f"
             model_commentary=f"Продолжение раунда {len(round_summaries)} от {username}",
             tool_name="user_followup",
             tool_result=followup_text,
+            attachments=validate_attachments(payload.attachments),
         ))
         next_round = int(old_state.get("round_index", 0)) + 1
         metadata["round_summaries"] = round_summaries

@@ -1,5 +1,6 @@
 """Проверяет обмен данными с Gemini API."""
 
+import argparse
 import json
 import os
 from pathlib import Path
@@ -11,15 +12,35 @@ API_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:gener
 
 
 def main() -> None:
-    key_path = Path(__file__).resolve().with_name("api.key")
+    parser = argparse.ArgumentParser(description="Проверяет доступность Gemini API выбранным API-ключом")
+    parser.add_argument(
+        "--key-file",
+        default=os.getenv("GEMINI_API_KEY_FILE", str(Path(__file__).resolve().with_name("api.key"))),
+        help="Файл с API-ключом (по умолчанию ./api.key или GEMINI_API_KEY_FILE)",
+    )
+    parser.add_argument(
+        "--model", default=os.getenv("GEMINI_MODEL", "gemini-3.8-flash"),
+        help="Идентификатор модели (по умолчанию gemini-3.8-flash)",
+    )
+    parser.add_argument(
+        "--key-index", type=int,
+        help="Номер непустой строки-ключа (по умолчанию второй, если их несколько)",
+    )
+    parser.add_argument("--timeout", type=float, default=60.0, help="Таймаут запроса в секундах (по умолчанию 60)")
+    args = parser.parse_args()
+    key_path = Path(args.key_file).expanduser().resolve()
     try:
-        api_key = key_path.read_text(encoding="utf-8").strip()
+        keys = [line.strip() for line in key_path.read_text(encoding="utf-8").splitlines() if line.strip()]
     except OSError as error:
         raise SystemExit(f"Не удалось прочитать {key_path}: {error}") from error
-    if not api_key:
+    if not keys:
         raise SystemExit(f"Файл {key_path} пуст")
+    key_index = args.key_index or (2 if len(keys) > 1 else 1)
+    if key_index < 1 or key_index > len(keys):
+        raise SystemExit(f"В файле {key_path} найдено ключей: {len(keys)}; индекс {key_index} недоступен")
+    api_key = keys[key_index - 1]
 
-    model = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
+    model = args.model
     payload = {
         "contents": [{"parts": [{"text": "Ответь одним словом: Gemini работает?"}]}]
     }
@@ -34,7 +55,7 @@ def main() -> None:
     )
 
     try:
-        with urlopen(request, timeout=30) as response:
+        with urlopen(request, timeout=args.timeout) as response:
             result = json.loads(response.read().decode("utf-8"))
     except HTTPError as error:
         details = error.read().decode("utf-8", errors="replace")
